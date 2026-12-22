@@ -150,8 +150,8 @@ local Config = {
 	AutoFarm = false,
 	FarmMode = "Nearest",
 	ResetWhenFull = false,
-	ResetWhenTargetBagAndMyBagFull = false,
-	BagSyncTarget = "",
+	ResetMurderPartnerFull = false,
+	SelectedBagPartner = "",
 	AvoidMurderer = false,
 	AutoGrabGun = false,
 	AutoEndRound = false,
@@ -223,6 +223,7 @@ end
 
 local Runtime = {
 	Connections = {},
+	CoinWatcherConns = {},
 	Highlights = {},
 	NameTags = {},
 	GunHighlight = nil,
@@ -245,9 +246,19 @@ local Runtime = {
 	BagIsFull = false,
 	HasResetThisRound = false,
 	HasReturnedToMapThisRound = false,
-	IsWaitingForBagSync = false,
-	PlayerDataSnapshot = nil,
 	CachedCoinContainer = nil,
+	LastTrackedCoinContainer = nil,
+	WatchedCoinItems = {},
+	RoundPlayerData = {},
+	PartnerMaxBagCache = {},
+	PartnerProfileQueried = {},
+	PartnerCoinsCollected = {},
+	PartnerLastCoinTime = {},
+	PartnerConfirmedFull = {},
+	PartnerFarmTime = {},
+	PartnerCoinContact = {},
+	PartnerLastServerCoins = {},
+	PartnerLastServerCoinChange = {},
 	CurrentMapFloorY = nil,
 	LastWebhookSend = os.clock(),
 	AntiAFKEnabled = false,
@@ -373,10 +384,15 @@ local function UpdateRolesScan()
 	end)
 
 	if ok and type(playerData) == "table" then
-		Runtime.PlayerDataSnapshot = playerData
+		Runtime.RoundPlayerData = playerData
 		local myData = playerData[LocalPlayer.Name]
 		if type(myData) == "table" then
 			Runtime.IsDeadInLobby = (myData.Dead == true)
+			local myCoins = tonumber(myData.Coins or myData.CurrentCoins)
+			local myMax = tonumber(myData.MaxCoins or myData.BagSize or myData.BagCapacity)
+			if myCoins and myMax and myMax > 0 and myCoins >= myMax then
+				Runtime.BagIsFull = true
+			end
 		end
 
 		for plrName, data in pairs(playerData) do
@@ -444,15 +460,16 @@ local function GetActiveMap()
 	return nil
 end
 
-local function IsRootPartOnActiveMap(hrp)
-	if not hrp then return false, nil end
+-- Détecte si un HRP donné est sur la carte active (et non au Lobby)
+local function IsHRPOnActiveMap(targetHRP, markLocalAlive)
+	if not targetHRP then return false, nil end
 
 	local lobby = Workspace:FindFirstChild("Lobby")
 	if lobby then
 		local lobbySpawn = lobby:FindFirstChildWhichIsA("SpawnLocation", true)
 			or lobby:FindFirstChildWhichIsA("BasePart", true)
 		if lobbySpawn then
-			local horizLobbyDist = (Vector3.new(hrp.Position.X, lobbySpawn.Position.Y, hrp.Position.Z) - lobbySpawn.Position).Magnitude
+			local horizLobbyDist = (Vector3.new(targetHRP.Position.X, lobbySpawn.Position.Y, targetHRP.Position.Z) - lobbySpawn.Position).Magnitude
 			if horizLobbyDist < 135 then
 				return false, nil
 			end
@@ -472,7 +489,7 @@ local function IsRootPartOnActiveMap(hrp)
 			local lowestSpawnY = math.huge
 			for _, sp in ipairs(spawnList) do
 				if sp:IsA("BasePart") then
-					local d = (Vector3.new(hrp.Position.X, sp.Position.Y, hrp.Position.Z) - sp.Position).Magnitude
+					local d = (Vector3.new(targetHRP.Position.X, sp.Position.Y, targetHRP.Position.Z) - sp.Position).Magnitude
 					if d < minSpawnDist then
 						minSpawnDist = d
 					end
@@ -482,7 +499,10 @@ local function IsRootPartOnActiveMap(hrp)
 				end
 			end
 			if minSpawnDist <= 280 then
-				return true, (lowestSpawnY ~= math.huge and lowestSpawnY or hrp.Position.Y)
+				if markLocalAlive then
+					Runtime.IsDeadInLobby = false
+				end
+				return true, (lowestSpawnY ~= math.huge and lowestSpawnY or targetHRP.Position.Y)
 			else
 				return false, nil
 			end
@@ -496,8 +516,11 @@ local function IsRootPartOnActiveMap(hrp)
 			local firstItem = children[1]
 			local part = firstItem:IsA("BasePart") and firstItem or firstItem:FindFirstChildWhichIsA("BasePart")
 			if part then
-				local horizDist = (Vector3.new(hrp.Position.X, part.Position.Y, hrp.Position.Z) - part.Position).Magnitude
+				local horizDist = (Vector3.new(targetHRP.Position.X, part.Position.Y, targetHRP.Position.Z) - part.Position).Magnitude
 				if horizDist <= 280 then
+					if markLocalAlive then
+						Runtime.IsDeadInLobby = false
+					end
 					return true, part.Position.Y
 				else
 					return false, nil
@@ -508,8 +531,11 @@ local function IsRootPartOnActiveMap(hrp)
 
 	local anyPart = map:FindFirstChildWhichIsA("BasePart", true)
 	if anyPart then
-		local horizDist = (Vector3.new(hrp.Position.X, anyPart.Position.Y, hrp.Position.Z) - anyPart.Position).Magnitude
+		local horizDist = (Vector3.new(targetHRP.Position.X, anyPart.Position.Y, targetHRP.Position.Z) - anyPart.Position).Magnitude
 		if horizDist <= 280 then
+			if markLocalAlive then
+				Runtime.IsDeadInLobby = false
+			end
 			return true, anyPart.Position.Y
 		end
 	end
@@ -519,80 +545,227 @@ end
 
 -- Détecte si le joueur est sur la carte active (y compris pendant les 10s avant le début de la partie)
 local function IsLocalPlayerOnActiveMap(localHRP)
-	local onMap, floorY = IsRootPartOnActiveMap(localHRP)
-	if onMap then
-		Runtime.IsDeadInLobby = false
-	end
-	return onMap, floorY
+	return IsHRPOnActiveMap(localHRP, true)
 end
 
-local function CheckReplicatedBagFull(inst, defaultMax)
-	if not inst then return false end
-	if inst:GetAttribute("BagFull") == true then
-		return true
+-- Détection de la capacité max du sac d'un autre joueur (40 standard / 50 Elite) et suivi de son sac
+local function ClearPartnerRoundTracking()
+	for _, c in ipairs(Runtime.CoinWatcherConns) do
+		pcall(function() c:Disconnect() end)
 	end
-	for _, attrName in ipairs({"CoinBag", "CurrentCoins", "Bag", "Coins"}) do
-		local val = inst:GetAttribute(attrName)
-		local maxVal = inst:GetAttribute("MaxCoins") or inst:GetAttribute("MaxBag")
-		if type(val) == "number" then
-			if type(maxVal) == "number" and maxVal > 0 and val >= maxVal then
-				return true
-			elseif attrName ~= "Coins" and type(defaultMax) == "number" and defaultMax > 0 and val >= defaultMax then
-				return true
-			end
-		end
-	end
-	local fullObj = inst:FindFirstChild("BagFull")
-	if fullObj and fullObj:IsA("BoolValue") and fullObj.Value == true then
-		return true
-	end
-	for _, valName in ipairs({"CoinBag", "CurrentCoins", "Bag"}) do
-		local obj = inst:FindFirstChild(valName)
-		if obj and (obj:IsA("IntValue") or obj:IsA("NumberValue")) then
-			local maxObj = inst:FindFirstChild("MaxCoins") or inst:FindFirstChild("MaxBag")
-			local maxVal = (maxObj and (maxObj:IsA("IntValue") or maxObj:IsA("NumberValue")) and maxObj.Value) or defaultMax
-			if type(maxVal) == "number" and maxVal > 0 and obj.Value >= maxVal then
-				return true
-			end
-		end
-	end
-	return false
+	table.clear(Runtime.CoinWatcherConns)
+	table.clear(Runtime.WatchedCoinItems)
+	table.clear(Runtime.PartnerCoinsCollected)
+	table.clear(Runtime.PartnerLastCoinTime)
+	table.clear(Runtime.PartnerConfirmedFull)
+	table.clear(Runtime.PartnerFarmTime)
+	table.clear(Runtime.PartnerCoinContact)
+	table.clear(Runtime.PartnerLastServerCoins)
+	table.clear(Runtime.PartnerLastServerCoinChange)
 end
 
-local function IsTargetPlayerDoneOrBagFull(targetName)
-	if type(targetName) ~= "string" or targetName == "" or targetName == LocalPlayer.Name then
-		return true
-	end
+local function QueryPartnerMaxBagAsync(plr)
+	if not plr or Runtime.PartnerProfileQueried[plr.Name] then return end
+	Runtime.PartnerProfileQueried[plr.Name] = true
 
-	local targetPlr = Players:FindFirstChild(targetName)
-	if not targetPlr then
-		return true
-	end
+	task.spawn(function()
+		local ok, profile = pcall(function()
+			local rf = ReplicatedStorage:FindFirstChild("GetProfileData", true)
+			if rf and rf:IsA("RemoteFunction") then
+				return rf:InvokeServer(plr.Name)
+			end
+			return nil
+		end)
+		if ok and type(profile) == "table" then
+			if profile.Elite == true then
+				Runtime.PartnerMaxBagCache[plr.Name] = 50
+			elseif type(profile.CoinBag) == "number" and profile.CoinBag >= 10 and profile.CoinBag <= 50 then
+				Runtime.PartnerMaxBagCache[plr.Name] = profile.CoinBag
+			elseif profile.Elite == false then
+				Runtime.PartnerMaxBagCache[plr.Name] = 40
+			end
+		end
+	end)
+end
 
-	local pData = Runtime.PlayerDataSnapshot and Runtime.PlayerDataSnapshot[targetPlr.Name]
+local function GetPartnerExpectedMaxBag(plr, pData)
 	if type(pData) == "table" then
-		if pData.Dead == true then
-			return true
+		local explicitMax = tonumber(pData.MaxCoins or pData.BagSize or pData.MaxBag or pData.BagCapacity)
+		if explicitMax and explicitMax > 0 then
+			return explicitMax
 		end
-		local dataCoins = pData.Coins or pData.CoinBag or pData.Bag or pData.CurrentCoins
-		local dataMax = pData.MaxCoins or pData.MaxBag or Runtime.MaxBagCapacity or 40
-		if type(dataCoins) == "number" and type(dataMax) == "number" and dataMax > 0 and dataCoins >= dataMax then
-			return true
+		if pData.Elite == true then
+			return 50
 		end
 	end
+	if plr then
+		local attrMax = tonumber(plr:GetAttribute("MaxCoins") or plr:GetAttribute("BagCapacity"))
+		if attrMax and attrMax > 0 then
+			return attrMax
+		end
+		if plr:GetAttribute("Elite") == true then
+			return 50
+		end
+		if Runtime.PartnerMaxBagCache[plr.Name] then
+			return Runtime.PartnerMaxBagCache[plr.Name]
+		end
+		QueryPartnerMaxBagAsync(plr)
+	end
+	return nil
+end
 
-	if not IsAlive(targetPlr) then
+local function SyncPartnerCoinContainerWatcher(coinContainer)
+	if coinContainer == Runtime.LastTrackedCoinContainer then
+		return
+	end
+
+	ClearPartnerRoundTracking()
+	Runtime.LastTrackedCoinContainer = coinContainer
+
+	if not coinContainer then
+		return
+	end
+
+	local function WatchCoinItem(item)
+		if not item or Runtime.WatchedCoinItems[item] then return end
+		local coinVisual = item:FindFirstChild("CoinVisual")
+		local touchPart = item:IsA("BasePart") and item
+			or (coinVisual and coinVisual:IsA("BasePart") and coinVisual)
+			or item:FindFirstChildWhichIsA("BasePart")
+		local visualPart = (coinVisual and coinVisual:IsA("BasePart")) and coinVisual or touchPart
+		if not touchPart then return end
+
+		local rec = {
+			TouchPart = touchPart,
+			VisualPart = visualPart,
+			LastPos = touchPart.Position,
+			Collected = false
+		}
+		Runtime.WatchedCoinItems[item] = rec
+
+		local function OnCoinCollectedBySomeone()
+			if rec.Collected then return end
+			if not coinContainer.Parent then return end
+			rec.Collected = true
+
+			if Runtime.VisitedCoins[item] then
+				return
+			end
+
+			local coinPos = (rec.TouchPart and rec.TouchPart.Parent and rec.TouchPart.Position) or rec.LastPos
+			local closestPlr = nil
+			local closestDist = 9.5
+
+			for _, plr in ipairs(Players:GetPlayers()) do
+				if IsAlive(plr) then
+					local hrp = GetRootPart(plr)
+					if hrp then
+						local d = (hrp.Position - coinPos).Magnitude
+						if d < closestDist then
+							closestDist = d
+							closestPlr = plr
+						end
+					end
+				end
+			end
+
+			if closestPlr and closestPlr ~= LocalPlayer then
+				Runtime.PartnerCoinsCollected[closestPlr] = (Runtime.PartnerCoinsCollected[closestPlr] or 0) + 1
+				Runtime.PartnerLastCoinTime[closestPlr] = os.clock()
+			end
+		end
+
+		if visualPart then
+			table.insert(Runtime.CoinWatcherConns, visualPart:GetPropertyChangedSignal("Transparency"):Connect(function()
+				if visualPart.Transparency >= 1 then
+					OnCoinCollectedBySomeone()
+				end
+			end))
+		end
+
+		table.insert(Runtime.CoinWatcherConns, item.AncestryChanged:Connect(function()
+			if not item:IsDescendantOf(coinContainer) then
+				OnCoinCollectedBySomeone()
+			end
+		end))
+	end
+
+	for _, child in ipairs(coinContainer:GetChildren()) do
+		WatchCoinItem(child)
+	end
+	table.insert(Runtime.CoinWatcherConns, coinContainer.ChildAdded:Connect(function(child)
+		task.defer(WatchCoinItem, child)
+	end))
+end
+
+local function IsPartnerBagFull(partnerPlr)
+	if not partnerPlr or partnerPlr == LocalPlayer or not IsAlive(partnerPlr) then
+		return false
+	end
+
+	local partnerHRP = GetRootPart(partnerPlr)
+	if not partnerHRP or not IsHRPOnActiveMap(partnerHRP, false) then
+		return false
+	end
+
+	local pData = Runtime.RoundPlayerData[partnerPlr.Name]
+	if type(pData) == "table" and pData.Dead == true then
+		return false
+	end
+
+	if Runtime.PartnerConfirmedFull[partnerPlr] then
 		return true
 	end
 
-	local targetHRP = GetRootPart(targetPlr)
-	if targetHRP and not IsRootPartOnActiveMap(targetHRP) then
-		return true
+	local expectedMax = GetPartnerExpectedMaxBag(partnerPlr, pData)
+
+	-- 1. Données serveur GetPlayerData / Attributs
+	if type(pData) == "table" then
+		if pData.BagFull == true or pData.Full == true then
+			Runtime.PartnerConfirmedFull[partnerPlr] = true
+			return true
+		end
+		local sCoins = tonumber(pData.Coins or pData.CurrentCoins or pData.CoinCount)
+		if sCoins then
+			if Runtime.PartnerLastServerCoins[partnerPlr] ~= sCoins then
+				Runtime.PartnerLastServerCoins[partnerPlr] = sCoins
+				Runtime.PartnerLastServerCoinChange[partnerPlr] = os.clock()
+			end
+			if expectedMax and sCoins >= expectedMax then
+				Runtime.PartnerConfirmedFull[partnerPlr] = true
+				return true
+			end
+			if sCoins >= 50 then
+				Runtime.PartnerConfirmedFull[partnerPlr] = true
+				return true
+			end
+			if sCoins >= 40 and (os.clock() - (Runtime.PartnerLastServerCoinChange[partnerPlr] or os.clock())) >= 2.5 then
+				Runtime.PartnerConfirmedFull[partnerPlr] = true
+				return true
+			end
+		end
 	end
 
-	if CheckReplicatedBagFull(targetPlr, Runtime.MaxBagCapacity or 40)
-		or CheckReplicatedBagFull(GetCharacter(targetPlr), Runtime.MaxBagCapacity or 40)
-	then
+	local attrCoins = tonumber(partnerPlr:GetAttribute("Coins") or partnerPlr:GetAttribute("CurrentCoins"))
+	if attrCoins then
+		if (expectedMax and attrCoins >= expectedMax) or attrCoins >= 50 then
+			Runtime.PartnerConfirmedFull[partnerPlr] = true
+			return true
+		end
+	end
+
+	-- 2. Compteur de pièces ramassées en direct sur la carte
+	local tracked = Runtime.PartnerCoinsCollected[partnerPlr] or 0
+	if expectedMax and tracked >= expectedMax then
+		Runtime.PartnerConfirmedFull[partnerPlr] = true
+		return true
+	end
+	if tracked >= 50 then
+		Runtime.PartnerConfirmedFull[partnerPlr] = true
+		return true
+	end
+	if tracked >= 40 and (os.clock() - (Runtime.PartnerLastCoinTime[partnerPlr] or os.clock())) >= 2.5 then
+		Runtime.PartnerConfirmedFull[partnerPlr] = true
 		return true
 	end
 
@@ -638,7 +811,6 @@ AddConnection(LocalPlayer.CharacterAdded, function()
 	Runtime.CurrentBagCount = 0
 	Runtime.HasResetThisRound = false
 	Runtime.HasReturnedToMapThisRound = false
-	Runtime.IsWaitingForBagSync = false
 	Runtime.IsCurrentlyFarming = false
 	Runtime.IsDeadInLobby = true
 	Runtime.IsFlinging = false
@@ -2337,7 +2509,6 @@ local function CleanFarmPhysics(forceClean)
 		return
 	end
 	Runtime.IsCurrentlyFarming = false
-	Runtime.IsWaitingForBagSync = false
 
 	if Runtime.ActiveTween then
 		pcall(function() Runtime.ActiveTween:Cancel() end)
@@ -2877,7 +3048,11 @@ pcall(function()
 	end
 end)
 
-local function GetServerPlayerNames()
+--------------------------------------------------------------------------------
+-- 1. ONGLET MAIN
+--------------------------------------------------------------------------------
+
+local function GetOtherPlayerNames()
 	local names = {}
 	for _, plr in ipairs(Players:GetPlayers()) do
 		if plr ~= LocalPlayer then
@@ -2885,14 +3060,18 @@ local function GetServerPlayerNames()
 		end
 	end
 	if #names == 0 then
-		table.insert(names, LocalPlayer.Name)
+		table.insert(names, "No Other Player")
 	end
 	return names
 end
 
---------------------------------------------------------------------------------
--- 1. ONGLET MAIN
---------------------------------------------------------------------------------
+local function FormatMurderPartnerToggleText(partnerName)
+	if not partnerName or partnerName == "" or partnerName == "None" or partnerName == "No Other Player" then
+		return "Reset When [Player] & I Have Bag Full"
+	end
+	local shortName = (#partnerName > 15) and (string.sub(partnerName, 1, 13) .. "..") or partnerName
+	return string.format("Reset When %s & I Have Bag Full", shortName)
+end
 
 CreateToggle(TabMain, "Auto Farm", Config.AutoFarm, false, function(val)
 	Config.AutoFarm = val
@@ -2909,32 +3088,35 @@ CreateToggle(TabMain, "Reset When Bag Full", Config.ResetWhenFull, false, functi
 	Config.ResetWhenFull = val
 end)
 
-local initialBagSyncTarget = (Config.BagSyncTarget ~= "" and Config.BagSyncTarget) or GetServerPlayerNames()[1]
-local ResetBagSyncToggle
-local BagSyncDropdown
+local InitialOtherPlayers = GetOtherPlayerNames()
+if Config.SelectedBagPartner == "" or not table.find(InitialOtherPlayers, Config.SelectedBagPartner) then
+	Config.SelectedBagPartner = InitialOtherPlayers[1]
+end
 
-ResetBagSyncToggle = CreateToggle(
+local MurderPartnerResetToggle = CreateToggle(
 	TabMain,
-	"Reset When " .. tostring(initialBagSyncTarget) .. " & My Bag Full",
-	Config.ResetWhenTargetBagAndMyBagFull,
+	FormatMurderPartnerToggleText(Config.SelectedBagPartner),
+	Config.ResetMurderPartnerFull,
 	false,
 	function(val)
-		Config.ResetWhenTargetBagAndMyBagFull = val
-		if not val then
-			Runtime.IsWaitingForBagSync = false
-		end
+		Config.ResetMurderPartnerFull = val
 	end
 )
 
-BagSyncDropdown = CreateDropdown(TabMain, "Bag Sync Player", GetServerPlayerNames(), initialBagSyncTarget, function(val)
-	Config.BagSyncTarget = val
-	if ResetBagSyncToggle then
-		ResetBagSyncToggle.SetText("Reset When " .. tostring(val) .. " & My Bag Full")
+local BagPartnerDropdown = CreateDropdown(
+	TabMain,
+	"Bag Full Player",
+	InitialOtherPlayers,
+	Config.SelectedBagPartner,
+	function(val)
+		Config.SelectedBagPartner = val
+		MurderPartnerResetToggle.SetText(FormatMurderPartnerToggleText(val))
+		local p = Players:FindFirstChild(val)
+		if p then
+			QueryPartnerMaxBagAsync(p)
+		end
 	end
-end)
-
-Config.BagSyncTarget = BagSyncDropdown.Get()
-ResetBagSyncToggle.SetText("Reset When " .. tostring(Config.BagSyncTarget) .. " & My Bag Full")
+)
 
 CreateToggle(TabMain, "Avoid Murderer", Config.AvoidMurderer, false, function(val)
 	Config.AvoidMurderer = val
@@ -2962,21 +3144,38 @@ end)
 -- 2. ONGLET TARGET
 --------------------------------------------------------------------------------
 
+local function GetServerPlayerNames()
+	local names = {}
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LocalPlayer then
+			table.insert(names, plr.Name)
+		end
+	end
+	if #names == 0 then
+		table.insert(names, LocalPlayer.Name)
+	end
+	return names
+end
+
 local TargetDropdown = CreateDropdown(TabTarget, "Target", GetServerPlayerNames(), Config.SelectedTarget ~= "" and Config.SelectedTarget or nil, function(val)
 	Config.SelectedTarget = val
 end)
 
 AddConnection(Players.PlayerAdded, function()
-	local names = GetServerPlayerNames()
-	TargetDropdown.SetOptions(names, true)
-	BagSyncDropdown.SetOptions(names, true)
+	TargetDropdown.SetOptions(GetServerPlayerNames(), true)
+	BagPartnerDropdown.SetOptions(GetOtherPlayerNames(), true)
+	MurderPartnerResetToggle.SetText(FormatMurderPartnerToggleText(BagPartnerDropdown.Get()))
 end)
 
-AddConnection(Players.PlayerRemoving, function()
+AddConnection(Players.PlayerRemoving, function(leavingPlr)
+	if leavingPlr then
+		Runtime.PartnerMaxBagCache[leavingPlr.Name] = nil
+		Runtime.PartnerProfileQueried[leavingPlr.Name] = nil
+	end
 	task.defer(function()
-		local names = GetServerPlayerNames()
-		TargetDropdown.SetOptions(names, true)
-		BagSyncDropdown.SetOptions(names, true)
+		TargetDropdown.SetOptions(GetServerPlayerNames(), true)
+		BagPartnerDropdown.SetOptions(GetOtherPlayerNames(), true)
+		MurderPartnerResetToggle.SetText(FormatMurderPartnerToggleText(BagPartnerDropdown.Get()))
 	end)
 end)
 
@@ -3539,6 +3738,7 @@ CreateButton(TabSettings, "Execute Command", function()
 		Config.SilentAim = false
 		Runtime.AimbotLocked = false
 		DisconnectSilentAimHooks()
+		ClearPartnerRoundTracking()
 		CleanFarmPhysics(true)
 		StopFlingPhysics()
 		for _, conn in ipairs(Runtime.Connections) do
@@ -3568,7 +3768,7 @@ AddConnection(RunService.Stepped, function()
 	local localChar = GetCharacter(LocalPlayer)
 	local localHRP = GetRootPart(LocalPlayer)
 
-	if Config.AutoFarm and Runtime.IsCurrentlyFarming and (not Runtime.BagIsFull or Runtime.IsWaitingForBagSync) and not Runtime.IsFlinging and localChar and localHRP then
+	if Config.AutoFarm and Runtime.IsCurrentlyFarming and not Runtime.BagIsFull and not Runtime.IsFlinging and localChar and localHRP then
 		for _, part in ipairs(localChar:GetChildren()) do
 			if part:IsA("BasePart") and part.CanCollide then
 				part.CanCollide = false
@@ -3670,6 +3870,92 @@ AddConnection(RunService.Heartbeat, function()
 				end
 			end
 		end
+	end
+end)
+
+--------------------------------------------------------------------------------
+-- BOUCLE DÉDIÉE : SUIVI DU SAC DU PARTENAIRE & RESET MURDERER (MÊME SANS AUTOFARM)
+--------------------------------------------------------------------------------
+task.spawn(function()
+	local CHECK_DT = 0.18
+	while ScreenGui.Parent do
+		local coinContainer = GetActiveCoinContainer()
+		SyncPartnerCoinContainerWatcher(coinContainer)
+
+		if coinContainer and coinContainer.Parent then
+			local partnerName = Config.SelectedBagPartner
+			local partnerPlr = (partnerName and partnerName ~= "" and partnerName ~= "No Other Player" and partnerName ~= LocalPlayer.Name)
+				and Players:FindFirstChild(partnerName)
+				or nil
+
+			if partnerPlr and IsAlive(partnerPlr) and not Runtime.PartnerConfirmedFull[partnerPlr] then
+				local pHRP = GetRootPart(partnerPlr)
+				local pHum = GetHumanoid(partnerPlr)
+				local onMap, floorY = IsHRPOnActiveMap(pHRP, false)
+
+				if onMap and pHRP and pHum then
+					-- Signal physique 1 : le joueur reste en contact avec une pièce active sans que le serveur ne la ramasse (sac plein)
+					local touchingCoinItem = nil
+					local activeCoinCount = 0
+					for item, rec in pairs(Runtime.WatchedCoinItems) do
+						if not rec.Collected and item.Parent == coinContainer and rec.VisualPart and rec.VisualPart.Parent and rec.VisualPart.Transparency < 1 then
+							activeCoinCount += 1
+							if rec.TouchPart and rec.TouchPart.Parent and (rec.TouchPart.Position - pHRP.Position).Magnitude <= 3.1 then
+								touchingCoinItem = item
+							end
+						end
+					end
+
+					if touchingCoinItem then
+						local prev = Runtime.PartnerCoinContact[partnerPlr]
+						if prev and prev.Coin == touchingCoinItem then
+							if (os.clock() - prev.StartTime) >= 1.0 then
+								Runtime.PartnerConfirmedFull[partnerPlr] = true
+							end
+						else
+							Runtime.PartnerCoinContact[partnerPlr] = { Coin = touchingCoinItem, StartTime = os.clock() }
+						end
+					else
+						Runtime.PartnerCoinContact[partnerPlr] = nil
+					end
+
+					-- Signal physique 2 : le partenaire utilisait un autofarm souterrain et est remonté debout immobile sur la map une fois plein
+					local isUndergroundPose = pHum.PlatformStand or (math.abs(pHRP.CFrame.LookVector.Y) > 0.75) or (floorY and pHRP.Position.Y < (floorY - 2.0))
+					if isUndergroundPose and activeCoinCount > 0 then
+						Runtime.PartnerFarmTime[partnerPlr] = (Runtime.PartnerFarmTime[partnerPlr] or 0) + CHECK_DT
+						Runtime.PartnerUprightSince = nil
+					elseif (Runtime.PartnerFarmTime[partnerPlr] or 0) >= 12 and activeCoinCount > 0 then
+						if not pHum.PlatformStand and math.abs(pHRP.CFrame.LookVector.Y) < 0.35 and pHRP.AssemblyLinearVelocity.Magnitude < 3 then
+							Runtime.PartnerUprightSince = Runtime.PartnerUprightSince or os.clock()
+							local lastPick = Runtime.PartnerLastCoinTime[partnerPlr] or 0
+							if (os.clock() - Runtime.PartnerUprightSince) >= 2.3 and (os.clock() - lastPick) >= 2.3 then
+								Runtime.PartnerConfirmedFull[partnerPlr] = true
+							end
+						else
+							Runtime.PartnerUprightSince = nil
+						end
+					end
+				end
+			end
+
+			-- Déclenchement automatique quand LocalPlayer est Murderer (même si Auto Farm est désactivé)
+			if Config.ResetMurderPartnerFull and not Config.AutoFarm and IsAlive(LocalPlayer) then
+				if Runtime.BagIsFull and not Runtime.HasResetThisRound and GetPlayerRole(LocalPlayer) == "Murderer" then
+					if partnerPlr and IsPartnerBagFull(partnerPlr) then
+						Runtime.HasResetThisRound = true
+						CleanFarmPhysics(true)
+						local hum = GetHumanoid(LocalPlayer)
+						if hum then
+							pcall(function() hum.Health = 0 end)
+						end
+					end
+				end
+			end
+		else
+			Runtime.PartnerUprightSince = nil
+		end
+
+		task.wait(CHECK_DT)
 	end
 end)
 
@@ -3807,7 +4093,7 @@ local function TweenRootAtSpeed(localHRP, targetCF, speed, coinContainer, checkC
 	while Config.AutoFarm
 		and not Runtime.IsFlinging
 		and IsAlive(LocalPlayer)
-		and (not Runtime.BagIsFull or Runtime.IsWaitingForBagSync)
+		and not Runtime.BagIsFull
 		and (os.clock() - startWait) < duration
 	do
 		local onMap = IsLocalPlayerOnActiveMap(localHRP)
@@ -3865,76 +4151,42 @@ task.spawn(function()
 				end
 
 				if Runtime.BagIsFull then
-					local isLocalMurderer = (GetPlayerRole(LocalPlayer) == "Murderer") or HasTool(LocalPlayer, "Knife")
-					local shouldWaitForBagSync = false
-					local canResetNow = false
+					CleanFarmPhysics()
+					local isLocalMurderer = (GetPlayerRole(LocalPlayer) == "Murderer")
+					local partnerName = Config.SelectedBagPartner
+					local partnerPlr = (partnerName and partnerName ~= "" and partnerName ~= "No Other Player" and partnerName ~= LocalPlayer.Name)
+						and Players:FindFirstChild(partnerName)
+						or nil
 
-					if Config.ResetWhenTargetBagAndMyBagFull then
-						local targetDone = IsTargetPlayerDoneOrBagFull(Config.BagSyncTarget)
-						if isLocalMurderer then
-							if targetDone then
-								canResetNow = true
-							else
-								shouldWaitForBagSync = true
+					if isLocalMurderer and Config.ResetMurderPartnerFull and partnerPlr then
+						if IsPartnerBagFull(partnerPlr) then
+							if not Runtime.HasResetThisRound then
+								Runtime.HasResetThisRound = true
+								pcall(function()
+									localHum.Health = 0
+								end)
 							end
 						else
-							if Config.ResetWhenFull or targetDone then
-								canResetNow = true
-							else
-								shouldWaitForBagSync = true
+							if not Runtime.HasReturnedToMapThisRound then
+								Runtime.HasReturnedToMapThisRound = true
+								TeleportToActiveMap()
 							end
 						end
 					elseif Config.ResetWhenFull then
-						canResetNow = true
-					end
-
-					if shouldWaitForBagSync then
-						Runtime.IsCurrentlyFarming = true
-						Runtime.IsWaitingForBagSync = true
-
-						if not Runtime.FarmBodyVelocity or Runtime.FarmBodyVelocity.Parent ~= localHRP then
-							if Runtime.FarmBodyVelocity then
-								pcall(function() Runtime.FarmBodyVelocity:Destroy() end)
-							end
-							local bv = Instance.new("BodyVelocity")
-							bv.Name = "HarmonyUndergroundBV"
-							bv.MaxForce = Vector3.new(9e9, 9e9, 9e9)
-							bv.Velocity = Vector3.zero
-							bv.Parent = localHRP
-							Runtime.FarmBodyVelocity = bv
-						end
-
-						localHum.PlatformStand = true
-						local baseFloorY = Runtime.CurrentMapFloorY or localHRP.Position.Y
-						local waitUnderY = baseFloorY - travelDepthBelowCoin
-						if localHRP.Position.Y > waitUnderY + 1.0 then
-							local hideUnderCF = CFrame.new(localHRP.Position.X, waitUnderY, localHRP.Position.Z) * undergroundRotation
-							TweenRootAtSpeed(localHRP, hideUnderCF, HARMONY_FARM_SPEED, nil, nil, false, 0)
-						else
-							localHRP.CFrame = CFrame.new(localHRP.Position.X, localHRP.Position.Y, localHRP.Position.Z) * undergroundRotation
-						end
-						task.wait(0.15)
-					elseif canResetNow then
-						Runtime.IsWaitingForBagSync = false
-						CleanFarmPhysics()
 						if not Runtime.HasResetThisRound then
 							Runtime.HasResetThisRound = true
 							pcall(function()
 								localHum.Health = 0
 							end)
 						end
-						task.wait(0.35)
 					else
-						Runtime.IsWaitingForBagSync = false
-						CleanFarmPhysics()
 						if not Runtime.HasReturnedToMapThisRound then
 							Runtime.HasReturnedToMapThisRound = true
 							TeleportToActiveMap()
 						end
-						task.wait(0.35)
 					end
+					task.wait(0.35)
 				else
-					Runtime.IsWaitingForBagSync = false
 					Runtime.HasResetThisRound = false
 					Runtime.HasReturnedToMapThisRound = false
 					Runtime.IsCurrentlyFarming = true
