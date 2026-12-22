@@ -151,7 +151,7 @@ local Config = {
 	FarmMode = "Nearest",
 	ResetWhenFull = false,
 	ResetMurderPartnerFull = false,
-	SelectedBagPartner = "",
+	SelectedBagPartners = {},
 	AvoidMurderer = false,
 	AutoGrabGun = false,
 	AutoEndRound = false,
@@ -213,6 +213,15 @@ if type(LoadedConfig) == "table" then
 			Config[k] = v
 		end
 	end
+	if type(Config.SelectedBagPartners) ~= "table" then
+		Config.SelectedBagPartners = {}
+	end
+	if #Config.SelectedBagPartners == 0 and type(LoadedConfig.SelectedBagPartner) == "string" then
+		local legacy = LoadedConfig.SelectedBagPartner
+		if legacy ~= "" and legacy ~= "No Other Player" and legacy ~= "None" then
+			table.insert(Config.SelectedBagPartners, legacy)
+		end
+	end
 end
 
 local function SaveCurrentConfig()
@@ -256,6 +265,7 @@ local Runtime = {
 	PartnerLastCoinTime = {},
 	PartnerConfirmedFull = {},
 	PartnerFarmTime = {},
+	PartnerUprightSince = {},
 	PartnerCoinContact = {},
 	PartnerLastServerCoins = {},
 	PartnerLastServerCoinChange = {},
@@ -548,7 +558,7 @@ local function IsLocalPlayerOnActiveMap(localHRP)
 	return IsHRPOnActiveMap(localHRP, true)
 end
 
--- Détection de la capacité max du sac d'un autre joueur (40 standard / 50 Elite) et suivi de son sac
+-- Détection multi-joueurs de la capacité max du sac (40 standard / 50 Elite) et suivi en direct
 local function ClearPartnerRoundTracking()
 	for _, c in ipairs(Runtime.CoinWatcherConns) do
 		pcall(function() c:Disconnect() end)
@@ -559,6 +569,7 @@ local function ClearPartnerRoundTracking()
 	table.clear(Runtime.PartnerLastCoinTime)
 	table.clear(Runtime.PartnerConfirmedFull)
 	table.clear(Runtime.PartnerFarmTime)
+	table.clear(Runtime.PartnerUprightSince)
 	table.clear(Runtime.PartnerCoinContact)
 	table.clear(Runtime.PartnerLastServerCoins)
 	table.clear(Runtime.PartnerLastServerCoinChange)
@@ -703,14 +714,16 @@ local function IsPartnerBagFull(partnerPlr)
 		return false
 	end
 
-	local partnerHRP = GetRootPart(partnerPlr)
-	if not partnerHRP or not IsHRPOnActiveMap(partnerHRP, false) then
-		return false
-	end
-
 	local pData = Runtime.RoundPlayerData[partnerPlr.Name]
-	if type(pData) == "table" and pData.Dead == true then
-		return false
+	if type(pData) == "table" then
+		if pData.Dead == true then
+			return false
+		end
+	else
+		local partnerHRP = GetRootPart(partnerPlr)
+		if not partnerHRP or not IsHRPOnActiveMap(partnerHRP, false) then
+			return false
+		end
 	end
 
 	if Runtime.PartnerConfirmedFull[partnerPlr] then
@@ -770,6 +783,47 @@ local function IsPartnerBagFull(partnerPlr)
 	end
 
 	return false
+end
+
+local function GetSelectedPartnerPlayers()
+	local list = {}
+	if type(Config.SelectedBagPartners) ~= "table" then
+		return list
+	end
+	for _, name in ipairs(Config.SelectedBagPartners) do
+		if type(name) == "string" and name ~= "" and name ~= "No Other Player" and name ~= LocalPlayer.Name then
+			local plr = Players:FindFirstChild(name)
+			if plr then
+				table.insert(list, plr)
+			end
+		end
+	end
+	return list
+end
+
+local function AreAllSelectedPartnersBagFull(selectedPlayers)
+	if #selectedPlayers == 0 then
+		return false
+	end
+
+	for _, partnerPlr in ipairs(selectedPlayers) do
+		local pData = Runtime.RoundPlayerData[partnerPlr.Name]
+		local partnerHRP = GetRootPart(partnerPlr)
+		local inActiveRound = false
+
+		if type(pData) == "table" then
+			inActiveRound = (pData.Dead == false) and IsAlive(partnerPlr)
+		else
+			inActiveRound = IsAlive(partnerPlr) and (partnerHRP ~= nil) and IsHRPOnActiveMap(partnerHRP, false)
+		end
+
+		-- Chaque joueur sélectionné encore en vie dans la manche doit avoir son sac plein
+		if inActiveRound and not IsPartnerBagFull(partnerPlr) then
+			return false
+		end
+	end
+
+	return true
 end
 
 local function FindGunDrop()
@@ -2150,6 +2204,244 @@ local function CreateDropdown(parent, labelPrefix, optionsList, defaultOption, c
 	}
 end
 
+-- CreateMultiDropdown (Sélection multiple de joueurs avec cases lumineuses sans fermer le menu au clic)
+local function CreateMultiDropdown(parent, labelPrefix, optionsList, defaultSelectedList, callback)
+	local container = Instance.new("Frame")
+	container.LayoutOrder = NextOrder()
+	container.Size = UDim2.new(1, 0, 0, 38)
+	container.BackgroundTransparency = 1
+	container.ClipsDescendants = true
+	container.Parent = parent
+
+	local selectedMap = {}
+	if type(defaultSelectedList) == "table" then
+		for _, v in ipairs(defaultSelectedList) do
+			if type(v) == "string" and v ~= "" and v ~= "No Other Player" and v ~= "None" then
+				selectedMap[v] = true
+			end
+		end
+	end
+
+	local isOpen = false
+	local currentOptions = {}
+
+	local mainBtn = Instance.new("TextButton")
+	mainBtn.Size = UDim2.new(1, 0, 0, 34)
+	mainBtn.Position = UDim2.new(0, 0, 0, 2)
+	mainBtn.BackgroundColor3 = Theme.ControlBg
+	mainBtn.BackgroundTransparency = 0.25
+	mainBtn.BorderSizePixel = 0
+	mainBtn.Text = ""
+	mainBtn.AutoButtonColor = false
+	mainBtn.Parent = container
+
+	local btnCorner = Instance.new("UICorner")
+	btnCorner.CornerRadius = UDim.new(0, 7)
+	btnCorner.Parent = mainBtn
+
+	local btnStroke = Instance.new("UIStroke")
+	btnStroke.Color = Theme.Stroke
+	btnStroke.Thickness = 1
+	btnStroke.Transparency = 0.3
+	btnStroke.Parent = mainBtn
+
+	local displayLabel = Instance.new("TextLabel")
+	displayLabel.Size = UDim2.new(1, -40, 1, 0)
+	displayLabel.Position = UDim2.new(0, 12, 0, 0)
+	displayLabel.BackgroundTransparency = 1
+	displayLabel.Font = Enum.Font.GothamMedium
+	displayLabel.TextSize = 13
+	displayLabel.TextColor3 = Theme.TextPrimary
+	displayLabel.TextXAlignment = Enum.TextXAlignment.Left
+	displayLabel.TextTruncate = Enum.TextTruncate.AtEnd
+	displayLabel.Parent = mainBtn
+
+	local dotsHolder = Instance.new("Frame")
+	dotsHolder.Size = UDim2.new(0, 12, 0, 12)
+	dotsHolder.Position = UDim2.new(1, -22, 0.5, -6)
+	dotsHolder.BackgroundTransparency = 1
+	dotsHolder.Parent = mainBtn
+
+	local dotPositions = {
+		UDim2.new(0, 1, 0, 1),
+		UDim2.new(1, -4, 0, 1),
+		UDim2.new(0, 1, 1, -4),
+		UDim2.new(1, -4, 1, -4)
+	}
+	for _, dPos in ipairs(dotPositions) do
+		local d = Instance.new("Frame")
+		d.Size = UDim2.new(0, 3, 0, 3)
+		d.Position = dPos
+		d.BackgroundColor3 = Theme.TextSecondary
+		d.BorderSizePixel = 0
+		d.Parent = dotsHolder
+		local dc = Instance.new("UICorner")
+		dc.CornerRadius = UDim.new(1, 0)
+		dc.Parent = d
+	end
+
+	local listFrame = Instance.new("Frame")
+	listFrame.Size = UDim2.new(1, 0, 0, 0)
+	listFrame.Position = UDim2.new(0, 0, 0, 40)
+	listFrame.BackgroundColor3 = Theme.ControlBg
+	listFrame.BackgroundTransparency = 0.12
+	listFrame.BorderSizePixel = 0
+	listFrame.Parent = container
+
+	local listCorner = Instance.new("UICorner")
+	listCorner.CornerRadius = UDim.new(0, 7)
+	listCorner.Parent = listFrame
+
+	local listLayout = Instance.new("UIListLayout")
+	listLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	listLayout.Padding = UDim.new(0, 2)
+	listLayout.Parent = listFrame
+
+	local function GetOrderedSelectedList()
+		local result = {}
+		for _, opt in ipairs(currentOptions) do
+			if opt ~= "No Other Player" and selectedMap[opt] then
+				table.insert(result, opt)
+			end
+		end
+		return result
+	end
+
+	local function RefreshHeaderDisplay()
+		local list = GetOrderedSelectedList()
+		if #list == 0 then
+			displayLabel.Text = labelPrefix .. " • None"
+		else
+			displayLabel.Text = labelPrefix .. " • " .. table.concat(list, ", ")
+		end
+	end
+
+	local function RebuildOptions(newOptions)
+		currentOptions = newOptions or {}
+		for _, child in ipairs(listFrame:GetChildren()) do
+			if child:IsA("TextButton") then
+				child:Destroy()
+			end
+		end
+
+		for idx, opt in ipairs(currentOptions) do
+			local isPlaceholder = (opt == "No Other Player")
+			local isChecked = (not isPlaceholder) and (selectedMap[opt] == true)
+
+			local optBtn = Instance.new("TextButton")
+			optBtn.LayoutOrder = idx
+			optBtn.Size = UDim2.new(1, 0, 0, 26)
+			optBtn.BackgroundColor3 = isChecked and Theme.Accent or Theme.CardBg
+			optBtn.BackgroundTransparency = isChecked and 0.72 or 0.25
+			optBtn.BorderSizePixel = 0
+			optBtn.Text = ""
+			optBtn.AutoButtonColor = false
+			optBtn.Parent = listFrame
+
+			if not isPlaceholder then
+				local checkBox = Instance.new("Frame")
+				checkBox.Size = UDim2.new(0, 10, 0, 10)
+				checkBox.Position = UDim2.new(0, 11, 0.5, -5)
+				checkBox.BackgroundColor3 = isChecked and Theme.Accent or Theme.ToggleOff
+				checkBox.BackgroundTransparency = isChecked and 0 or 0.25
+				checkBox.BorderSizePixel = 0
+				checkBox.Parent = optBtn
+
+				local checkCorner = Instance.new("UICorner")
+				checkCorner.CornerRadius = UDim.new(0, 3)
+				checkCorner.Parent = checkBox
+
+				local checkStroke = Instance.new("UIStroke")
+				checkStroke.Color = Theme.Stroke
+				checkStroke.Thickness = 1
+				checkStroke.Transparency = isChecked and 0.1 or 0.45
+				checkStroke.Parent = checkBox
+			end
+
+			local optLabel = Instance.new("TextLabel")
+			optLabel.Size = UDim2.new(1, -34, 1, 0)
+			optLabel.Position = UDim2.new(0, isPlaceholder and 12 or 28, 0, 0)
+			optLabel.BackgroundTransparency = 1
+			optLabel.Text = tostring(opt)
+			optLabel.Font = isChecked and Enum.Font.GothamBold or Enum.Font.Gotham
+			optLabel.TextSize = 12
+			optLabel.TextColor3 = isChecked and Theme.TextPrimary or Theme.TextSecondary
+			optLabel.TextXAlignment = Enum.TextXAlignment.Left
+			optLabel.TextTruncate = Enum.TextTruncate.AtEnd
+			optLabel.Parent = optBtn
+
+			if not isPlaceholder then
+				optBtn.MouseButton1Click:Connect(function()
+					if selectedMap[opt] then
+						selectedMap[opt] = nil
+					else
+						selectedMap[opt] = true
+					end
+					RefreshHeaderDisplay()
+					RebuildOptions(currentOptions)
+					local updatedList = GetOrderedSelectedList()
+					if callback then
+						task.spawn(callback, updatedList)
+					end
+					SaveCurrentConfig()
+				end)
+			end
+		end
+
+		RefreshHeaderDisplay()
+
+		local totalListHeight = #currentOptions * 28
+		listFrame.Size = UDim2.new(1, 0, 0, totalListHeight)
+		if isOpen then
+			container.Size = UDim2.new(1, 0, 0, 42 + totalListHeight)
+		end
+	end
+
+	RebuildOptions(optionsList)
+
+	RegisterThemeUpdater(function()
+		mainBtn.BackgroundColor3 = Theme.ControlBg
+		btnStroke.Color = Theme.Stroke
+		listFrame.BackgroundColor3 = Theme.ControlBg
+		RebuildOptions(currentOptions)
+	end)
+
+	mainBtn.MouseButton1Click:Connect(function()
+		isOpen = not isOpen
+		local targetHeight = isOpen and (42 + (#currentOptions * 28)) or 38
+		TweenService:Create(container, TweenInfo.new(0.16), {
+			Size = UDim2.new(1, 0, 0, targetHeight)
+		}):Play()
+	end)
+
+	return {
+		SetOptions = function(newOpts, keepSelection)
+			if not keepSelection then
+				table.clear(selectedMap)
+			else
+				local validSet = {}
+				for _, o in ipairs(newOpts) do
+					if o ~= "No Other Player" then
+						validSet[o] = true
+					end
+				end
+				for k in pairs(selectedMap) do
+					if not validSet[k] then
+						selectedMap[k] = nil
+					end
+				end
+			end
+			RebuildOptions(newOpts)
+			if callback then
+				task.spawn(callback, GetOrderedSelectedList())
+			end
+		end,
+		Get = function()
+			return GetOrderedSelectedList()
+		end
+	}
+end
+
 local function CreateSlider(parent, text, minVal, maxVal, defaultVal, callback)
 	local row = Instance.new("Frame")
 	row.LayoutOrder = NextOrder()
@@ -3065,12 +3357,18 @@ local function GetOtherPlayerNames()
 	return names
 end
 
-local function FormatMurderPartnerToggleText(partnerName)
-	if not partnerName or partnerName == "" or partnerName == "None" or partnerName == "No Other Player" then
-		return "Reset When [Player] & I Have Bag Full"
+local function FormatMurderPartnersToggleText(selectedList)
+	if type(selectedList) ~= "table" or #selectedList == 0 then
+		return "Reset When [Players] & I Have Bag Full"
+	elseif #selectedList == 1 then
+		local pName = selectedList[1]
+		local shortName = (#pName > 14) and (string.sub(pName, 1, 12) .. "..") or pName
+		return string.format("Reset When %s & I Have Bag Full", shortName)
+	else
+		local first = selectedList[1]
+		local shortFirst = (#first > 11) and (string.sub(first, 1, 9) .. "..") or first
+		return string.format("Reset When %s +%d & I Have Bag Full", shortFirst, #selectedList - 1)
 	end
-	local shortName = (#partnerName > 15) and (string.sub(partnerName, 1, 13) .. "..") or partnerName
-	return string.format("Reset When %s & I Have Bag Full", shortName)
 end
 
 CreateToggle(TabMain, "Auto Farm", Config.AutoFarm, false, function(val)
@@ -3089,13 +3387,17 @@ CreateToggle(TabMain, "Reset When Bag Full", Config.ResetWhenFull, false, functi
 end)
 
 local InitialOtherPlayers = GetOtherPlayerNames()
-if Config.SelectedBagPartner == "" or not table.find(InitialOtherPlayers, Config.SelectedBagPartner) then
-	Config.SelectedBagPartner = InitialOtherPlayers[1]
+local FilteredInitialPartners = {}
+for _, name in ipairs(Config.SelectedBagPartners) do
+	if table.find(InitialOtherPlayers, name) and name ~= "No Other Player" then
+		table.insert(FilteredInitialPartners, name)
+	end
 end
+Config.SelectedBagPartners = FilteredInitialPartners
 
 local MurderPartnerResetToggle = CreateToggle(
 	TabMain,
-	FormatMurderPartnerToggleText(Config.SelectedBagPartner),
+	FormatMurderPartnersToggleText(Config.SelectedBagPartners),
 	Config.ResetMurderPartnerFull,
 	false,
 	function(val)
@@ -3103,17 +3405,19 @@ local MurderPartnerResetToggle = CreateToggle(
 	end
 )
 
-local BagPartnerDropdown = CreateDropdown(
+local BagPartnerMultiDropdown = CreateMultiDropdown(
 	TabMain,
-	"Bag Full Player",
+	"Bag Full Players",
 	InitialOtherPlayers,
-	Config.SelectedBagPartner,
-	function(val)
-		Config.SelectedBagPartner = val
-		MurderPartnerResetToggle.SetText(FormatMurderPartnerToggleText(val))
-		local p = Players:FindFirstChild(val)
-		if p then
-			QueryPartnerMaxBagAsync(p)
+	Config.SelectedBagPartners,
+	function(selectedList)
+		Config.SelectedBagPartners = selectedList
+		MurderPartnerResetToggle.SetText(FormatMurderPartnersToggleText(selectedList))
+		for _, pName in ipairs(selectedList) do
+			local p = Players:FindFirstChild(pName)
+			if p then
+				QueryPartnerMaxBagAsync(p)
+			end
 		end
 	end
 )
@@ -3163,8 +3467,9 @@ end)
 
 AddConnection(Players.PlayerAdded, function()
 	TargetDropdown.SetOptions(GetServerPlayerNames(), true)
-	BagPartnerDropdown.SetOptions(GetOtherPlayerNames(), true)
-	MurderPartnerResetToggle.SetText(FormatMurderPartnerToggleText(BagPartnerDropdown.Get()))
+	BagPartnerMultiDropdown.SetOptions(GetOtherPlayerNames(), true)
+	Config.SelectedBagPartners = BagPartnerMultiDropdown.Get()
+	MurderPartnerResetToggle.SetText(FormatMurderPartnersToggleText(Config.SelectedBagPartners))
 end)
 
 AddConnection(Players.PlayerRemoving, function(leavingPlr)
@@ -3174,8 +3479,9 @@ AddConnection(Players.PlayerRemoving, function(leavingPlr)
 	end
 	task.defer(function()
 		TargetDropdown.SetOptions(GetServerPlayerNames(), true)
-		BagPartnerDropdown.SetOptions(GetOtherPlayerNames(), true)
-		MurderPartnerResetToggle.SetText(FormatMurderPartnerToggleText(BagPartnerDropdown.Get()))
+		BagPartnerMultiDropdown.SetOptions(GetOtherPlayerNames(), true)
+		Config.SelectedBagPartners = BagPartnerMultiDropdown.Get()
+		MurderPartnerResetToggle.SetText(FormatMurderPartnersToggleText(Config.SelectedBagPartners))
 	end)
 end)
 
@@ -3874,7 +4180,7 @@ AddConnection(RunService.Heartbeat, function()
 end)
 
 --------------------------------------------------------------------------------
--- BOUCLE DÉDIÉE : SUIVI DU SAC DU PARTENAIRE & RESET MURDERER (MÊME SANS AUTOFARM)
+-- BOUCLE DÉDIÉE : SUIVI MULTI-JOUEURS DES SACS & RESET MURDERER
 --------------------------------------------------------------------------------
 task.spawn(function()
 	local CHECK_DT = 0.18
@@ -3883,56 +4189,64 @@ task.spawn(function()
 		SyncPartnerCoinContainerWatcher(coinContainer)
 
 		if coinContainer and coinContainer.Parent then
-			local partnerName = Config.SelectedBagPartner
-			local partnerPlr = (partnerName and partnerName ~= "" and partnerName ~= "No Other Player" and partnerName ~= LocalPlayer.Name)
-				and Players:FindFirstChild(partnerName)
-				or nil
+			-- Récupération des pièces actives une seule fois par tick pour suivre l'ensemble des joueurs
+			local activeCoinParts = {}
+			for item, rec in pairs(Runtime.WatchedCoinItems) do
+				if not rec.Collected and item.Parent == coinContainer and rec.VisualPart and rec.VisualPart.Parent and rec.VisualPart.Transparency < 1 then
+					if rec.TouchPart and rec.TouchPart.Parent then
+						table.insert(activeCoinParts, { Item = item, Pos = rec.TouchPart.Position })
+					end
+				end
+			end
+			local activeCoinCount = #activeCoinParts
 
-			if partnerPlr and IsAlive(partnerPlr) and not Runtime.PartnerConfirmedFull[partnerPlr] then
-				local pHRP = GetRootPart(partnerPlr)
-				local pHum = GetHumanoid(partnerPlr)
-				local onMap, floorY = IsHRPOnActiveMap(pHRP, false)
+			-- Suivi simultané de chaque joueur présent sur la carte (même si coché en cours de manche)
+			for _, plr in ipairs(Players:GetPlayers()) do
+				if plr ~= LocalPlayer and IsAlive(plr) and not Runtime.PartnerConfirmedFull[plr] then
+					local pHRP = GetRootPart(plr)
+					local pHum = GetHumanoid(plr)
+					local pData = Runtime.RoundPlayerData[plr.Name]
+					local isDeadData = (type(pData) == "table" and pData.Dead == true)
+					local onMap, floorY = IsHRPOnActiveMap(pHRP, false)
 
-				if onMap and pHRP and pHum then
-					-- Signal physique 1 : le joueur reste en contact avec une pièce active sans que le serveur ne la ramasse (sac plein)
-					local touchingCoinItem = nil
-					local activeCoinCount = 0
-					for item, rec in pairs(Runtime.WatchedCoinItems) do
-						if not rec.Collected and item.Parent == coinContainer and rec.VisualPart and rec.VisualPart.Parent and rec.VisualPart.Transparency < 1 then
-							activeCoinCount += 1
-							if rec.TouchPart and rec.TouchPart.Parent and (rec.TouchPart.Position - pHRP.Position).Magnitude <= 3.1 then
-								touchingCoinItem = item
+					if not isDeadData and onMap and pHRP and pHum then
+						-- Signal physique 1 : contact prolongé avec une pièce active sans ramassage (sac plein)
+						local touchingCoinItem = nil
+						for _, cInfo in ipairs(activeCoinParts) do
+							if (cInfo.Pos - pHRP.Position).Magnitude <= 3.1 then
+								touchingCoinItem = cInfo.Item
+								break
 							end
 						end
-					end
 
-					if touchingCoinItem then
-						local prev = Runtime.PartnerCoinContact[partnerPlr]
-						if prev and prev.Coin == touchingCoinItem then
-							if (os.clock() - prev.StartTime) >= 1.0 then
-								Runtime.PartnerConfirmedFull[partnerPlr] = true
+						if touchingCoinItem then
+							local prev = Runtime.PartnerCoinContact[plr]
+							if prev and prev.Coin == touchingCoinItem then
+								if (os.clock() - prev.StartTime) >= 1.0 then
+									Runtime.PartnerConfirmedFull[plr] = true
+								end
+							else
+								Runtime.PartnerCoinContact[plr] = { Coin = touchingCoinItem, StartTime = os.clock() }
 							end
 						else
-							Runtime.PartnerCoinContact[partnerPlr] = { Coin = touchingCoinItem, StartTime = os.clock() }
+							Runtime.PartnerCoinContact[plr] = nil
 						end
-					else
-						Runtime.PartnerCoinContact[partnerPlr] = nil
-					end
 
-					-- Signal physique 2 : le partenaire utilisait un autofarm souterrain et est remonté debout immobile sur la map une fois plein
-					local isUndergroundPose = pHum.PlatformStand or (math.abs(pHRP.CFrame.LookVector.Y) > 0.75) or (floorY and pHRP.Position.Y < (floorY - 2.0))
-					if isUndergroundPose and activeCoinCount > 0 then
-						Runtime.PartnerFarmTime[partnerPlr] = (Runtime.PartnerFarmTime[partnerPlr] or 0) + CHECK_DT
-						Runtime.PartnerUprightSince = nil
-					elseif (Runtime.PartnerFarmTime[partnerPlr] or 0) >= 12 and activeCoinCount > 0 then
-						if not pHum.PlatformStand and math.abs(pHRP.CFrame.LookVector.Y) < 0.35 and pHRP.AssemblyLinearVelocity.Magnitude < 3 then
-							Runtime.PartnerUprightSince = Runtime.PartnerUprightSince or os.clock()
-							local lastPick = Runtime.PartnerLastCoinTime[partnerPlr] or 0
-							if (os.clock() - Runtime.PartnerUprightSince) >= 2.3 and (os.clock() - lastPick) >= 2.3 then
-								Runtime.PartnerConfirmedFull[partnerPlr] = true
+						-- Signal physique 2 : autofarm souterrain terminé -> remonté debout immobile sur la carte
+						local isUndergroundPose = pHum.PlatformStand or (math.abs(pHRP.CFrame.LookVector.Y) > 0.75) or (floorY and pHRP.Position.Y < (floorY - 2.0))
+						if isUndergroundPose and activeCoinCount > 0 then
+							Runtime.PartnerFarmTime[plr] = (Runtime.PartnerFarmTime[plr] or 0) + CHECK_DT
+							Runtime.PartnerUprightSince[plr] = nil
+						elseif (Runtime.PartnerFarmTime[plr] or 0) >= 12 and activeCoinCount > 0 then
+							if not pHum.PlatformStand and math.abs(pHRP.CFrame.LookVector.Y) < 0.35 and pHRP.AssemblyLinearVelocity.Magnitude < 3 then
+								Runtime.PartnerUprightSince[plr] = Runtime.PartnerUprightSince[plr] or os.clock()
+								local lastPick = Runtime.PartnerLastCoinTime[plr] or 0
+								if (os.clock() - Runtime.PartnerUprightSince[plr]) >= 2.3 and (os.clock() - lastPick) >= 2.3 then
+									Runtime.PartnerConfirmedFull[plr] = true
+								end
+							else
+								Runtime.PartnerUprightSince[plr] = nil
 							end
-						else
-							Runtime.PartnerUprightSince = nil
 						end
 					end
 				end
@@ -3941,7 +4255,8 @@ task.spawn(function()
 			-- Déclenchement automatique quand LocalPlayer est Murderer (même si Auto Farm est désactivé)
 			if Config.ResetMurderPartnerFull and not Config.AutoFarm and IsAlive(LocalPlayer) then
 				if Runtime.BagIsFull and not Runtime.HasResetThisRound and GetPlayerRole(LocalPlayer) == "Murderer" then
-					if partnerPlr and IsPartnerBagFull(partnerPlr) then
+					local selectedPlayers = GetSelectedPartnerPlayers()
+					if #selectedPlayers > 0 and AreAllSelectedPartnersBagFull(selectedPlayers) then
 						Runtime.HasResetThisRound = true
 						CleanFarmPhysics(true)
 						local hum = GetHumanoid(LocalPlayer)
@@ -3951,8 +4266,6 @@ task.spawn(function()
 					end
 				end
 			end
-		else
-			Runtime.PartnerUprightSince = nil
 		end
 
 		task.wait(CHECK_DT)
@@ -4153,13 +4466,10 @@ task.spawn(function()
 				if Runtime.BagIsFull then
 					CleanFarmPhysics()
 					local isLocalMurderer = (GetPlayerRole(LocalPlayer) == "Murderer")
-					local partnerName = Config.SelectedBagPartner
-					local partnerPlr = (partnerName and partnerName ~= "" and partnerName ~= "No Other Player" and partnerName ~= LocalPlayer.Name)
-						and Players:FindFirstChild(partnerName)
-						or nil
+					local selectedPlayers = GetSelectedPartnerPlayers()
 
-					if isLocalMurderer and Config.ResetMurderPartnerFull and partnerPlr then
-						if IsPartnerBagFull(partnerPlr) then
+					if isLocalMurderer and Config.ResetMurderPartnerFull and #selectedPlayers > 0 then
+						if AreAllSelectedPartnersBagFull(selectedPlayers) then
 							if not Runtime.HasResetThisRound then
 								Runtime.HasResetThisRound = true
 								pcall(function()
